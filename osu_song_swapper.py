@@ -20,6 +20,10 @@ import subprocess
 import sys
 import threading
 import os
+import hashlib
+import re
+import zipfile
+from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -50,9 +54,12 @@ from PySide6.QtWidgets import (
 )
 
 CACHE_NAME = "osu_audio_swapper_cache_sync_toggle_v1.json"
+LAZER_CACHE_NAME = "osu_audio_swapper_lazer_cache_v1.json"
 DEFAULT_BPM_TOLERANCE = 0.03
 APP_NAME = "osu-audio-swapper"
 CONFIG_NAME = "config.json"
+HASH_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+AUDIO_EXTENSIONS = {".mp3", ".ogg", ".wav", ".flac", ".m4a", ".aac"}
 
 
 def app_dir() -> Path:
@@ -123,7 +130,9 @@ def default_songs_folder() -> str:
     local = os.getenv("LOCALAPPDATA")
     if local:
         guesses.append(Path(local) / "osu!" / "Songs")
+        guesses.append(Path(local) / "osu")
     guesses.append(Path.home() / "AppData" / "Local" / "osu!" / "Songs")
+    guesses.append(Path.home() / "AppData" / "Roaming" / "osu")
 
     for g in guesses:
         if g.exists():
@@ -141,6 +150,72 @@ def bundled_tool(name: str) -> str:
     return found or name
 
 
+def is_lazer_root(path: Path) -> bool:
+    return (path / "client.realm").exists() and (path / "files").is_dir()
+
+
+def osu_storage_path(root: Path, hash_value: str) -> Path:
+    hash_value = hash_value.lower()
+    return root / "files" / hash_value[0] / hash_value[:2] / hash_value
+
+
+def safe_filename(value: str, fallback: str = "song") -> str:
+    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", value).strip(" .")
+    cleaned = re.sub(r"\s+", " ", cleaned)
+    return cleaned[:180] or fallback
+
+
+def cache_key(path: Path) -> str:
+    return hashlib.sha256(str(path.resolve()).casefold().encode("utf-8", errors="replace")).hexdigest()[:16]
+
+
+def normalised_archive_name(filename: str) -> str:
+    return filename.replace("\\", "/").lstrip("/")
+
+
+def blob_extension(path: Path) -> str:
+    try:
+        with path.open("rb") as f:
+            data = f.read(128)
+    except OSError:
+        return ""
+
+    if data.startswith(b"\xef\xbb\xbf"):
+        data = data[3:]
+    if data.lstrip().startswith(b"osu file format v"):
+        return ".osu"
+    if data.startswith(b"\xff\xd8\xff"):
+        return ".jpg"
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return ".png"
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return ".gif"
+    if data.startswith(b"OggS"):
+        return ".ogg"
+    if data.startswith(b"fLaC"):
+        return ".flac"
+    if data.startswith(b"ID3") or data[:2] in (b"\xff\xfb", b"\xff\xf3", b"\xff\xf2"):
+        return ".mp3"
+    if data.startswith(b"BM"):
+        return ".bmp"
+    if len(data) >= 12 and data[:4] == b"RIFF":
+        if data[8:12] == b"WAVE":
+            return ".wav"
+        if data[8:12] == b"AVI ":
+            return ".avi"
+        if data[8:12] == b"WEBP":
+            return ".webp"
+    if len(data) >= 12 and data[4:8] == b"ftyp":
+        return ".mp4"
+    return ""
+
+
+def looks_like_lazer_blob(path: Path) -> bool:
+    if not path.is_file() or not HASH_RE.match(path.name):
+        return False
+    parts = path.parts
+    return len(parts) >= 3 and parts[-2].lower() == path.name[:2].lower() and parts[-3].lower() == path.name[:1].lower()
+
 
 @dataclass
 class BeatmapInfo:
@@ -156,6 +231,12 @@ class BeatmapInfo:
     folder_path: str
     audio_filename: str
     audio_path: str
+    storage_mode: str = "stable"
+    lazer_root: str = ""
+    beatmapset_id: str = ""
+    beatmap_id: str = ""
+    source_hash: str = ""
+    audio_hash: str = ""
 
     @property
     def display(self) -> str:
@@ -382,7 +463,15 @@ def audio_length(path: Path) -> Optional[float]:
         return None
 
 
-def parse_osu(path: Path, include_audio_length: bool = False) -> Optional[BeatmapInfo]:
+def parse_osu(
+    path: Path,
+    include_audio_length: bool = False,
+    audio_path_override: Optional[Path] = None,
+    storage_mode: str = "stable",
+    lazer_root: str = "",
+    source_hash: str = "",
+    audio_hash: str = "",
+) -> Optional[BeatmapInfo]:
     try:
         text = read_text(path)
     except Exception:
@@ -393,7 +482,7 @@ def parse_osu(path: Path, include_audio_length: bool = False) -> Optional[Beatma
     audio_filename = general.get("AudioFilename", "").strip()
     if not audio_filename:
         return None
-    audio_path = path.parent / audio_filename
+    audio_path = audio_path_override if audio_path_override is not None else path.parent / audio_filename
     primary_bpm = get_primary_bpm(lines)
     map_start_note_ms = get_first_note_ms(lines)
     sync_note_ms = get_first_note_ms_for_bpm(lines, primary_bpm)
@@ -410,10 +499,132 @@ def parse_osu(path: Path, include_audio_length: bool = False) -> Optional[Beatma
         folder_path=str(path.parent),
         audio_filename=audio_filename,
         audio_path=str(audio_path),
+        storage_mode=storage_mode,
+        lazer_root=lazer_root,
+        beatmapset_id=metadata.get("BeatmapSetID", ""),
+        beatmap_id=metadata.get("BeatmapID", ""),
+        source_hash=source_hash,
+        audio_hash=audio_hash,
     )
 
 
+@dataclass
+class LazerBlob:
+    path: Path
+    hash: str
+    extension: str
+    size: int
+    mtime: float
+
+
+def iter_lazer_blobs(lazer_root: Path) -> list[LazerBlob]:
+    files_root = lazer_root / "files"
+    blobs: list[LazerBlob] = []
+    for path in files_root.rglob("*"):
+        if not looks_like_lazer_blob(path):
+            continue
+        ext = blob_extension(path)
+        if not ext:
+            continue
+        stat = path.stat()
+        blobs.append(LazerBlob(path=path, hash=path.name.lower(), extension=ext, size=stat.st_size, mtime=stat.st_mtime))
+    return blobs
+
+
+def resolve_lazer_audio(
+    info: BeatmapInfo,
+    set_maps: list[BeatmapInfo],
+    audio_blobs: list[LazerBlob],
+) -> Optional[LazerBlob]:
+    wanted_ext = Path(info.audio_filename).suffix.lower()
+    if wanted_ext not in AUDIO_EXTENSIONS:
+        return None
+
+    # osu! lazer stores files by content hash only. In current imports, all files
+    # from a beatmap archive retain closely clustered write times. This lets us
+    # safely resolve the main audio without writing to client.realm.
+    map_times = [Path(m.osu_path).stat().st_mtime for m in set_maps if Path(m.osu_path).exists()]
+    if not map_times:
+        return None
+
+    matching_ext = [b for b in audio_blobs if b.extension == wanted_ext]
+    if not matching_ext:
+        return None
+
+    for window_seconds in (2.5, 10.0, 60.0):
+        candidates = [
+            b for b in matching_ext
+            if min(abs(b.mtime - t) for t in map_times) <= window_seconds
+        ]
+        if candidates:
+            # Hitsounds can be .wav/.ogg too; the main track is almost always
+            # the largest audio file in the archive.
+            return max(candidates, key=lambda b: (b.size, -min(abs(b.mtime - t) for t in map_times)))
+
+    return None
+
+
+def scan_lazer(lazer_root: Path, progress_cb=None, include_audio_length: bool = False) -> list[BeatmapInfo]:
+    blobs = iter_lazer_blobs(lazer_root)
+    osu_blobs = [b for b in blobs if b.extension == ".osu"]
+    audio_blobs = [b for b in blobs if b.extension in AUDIO_EXTENSIONS]
+    maps_by_set: dict[str, list[BeatmapInfo]] = defaultdict(list)
+
+    total = max(1, len(osu_blobs))
+    for index, blob in enumerate(osu_blobs, start=1):
+        info = parse_osu(
+            blob.path,
+            include_audio_length=False,
+            storage_mode="lazer",
+            lazer_root=str(lazer_root),
+            source_hash=blob.hash,
+        )
+        if info and info.bpm is not None and info.first_note_ms is not None:
+            set_key = info.beatmapset_id or info.source_hash
+            maps_by_set[set_key].append(info)
+        if progress_cb and (index % 50 == 0 or index == total):
+            progress_cb(int(index / total * 55), f"Scanning lazer beatmaps {index}/{total}...")
+
+    resolved: list[BeatmapInfo] = []
+    set_items = list(maps_by_set.items())
+    total_sets = max(1, len(set_items))
+    for index, (_set_id, set_maps) in enumerate(set_items, start=1):
+        audio_by_name: dict[str, Optional[LazerBlob]] = {}
+        for info in set_maps:
+            key = info.audio_filename.casefold()
+            if key not in audio_by_name:
+                audio_by_name[key] = resolve_lazer_audio(info, set_maps, audio_blobs)
+            audio = audio_by_name[key]
+            if not audio:
+                continue
+            info.audio_path = str(audio.path)
+            info.audio_hash = audio.hash
+            if include_audio_length:
+                info.audio_length_seconds = audio_length(audio.path)
+            resolved.append(info)
+        if progress_cb and (index % 20 == 0 or index == total_sets):
+            progress_cb(55 + int(index / total_sets * 45), f"Resolving lazer audio {index}/{total_sets} sets...")
+
+    deduped: dict[str, BeatmapInfo] = {}
+    for m in resolved:
+        deduped[m.source_hash or str(Path(m.osu_path).resolve()).lower()] = m
+    maps = list(deduped.values())
+
+    try:
+        cache_path(lazer_root).write_text(
+            json.dumps([asdict(m) for m in maps], separators=(",", ":"), ensure_ascii=False),
+            encoding="utf-8",
+        )
+    except OSError:
+        pass
+    return maps
+
+
 def cache_path(songs_folder: Path) -> Path:
+    if is_lazer_root(songs_folder):
+        p = settings_dir() / "caches"
+        p.mkdir(parents=True, exist_ok=True)
+        return p / f"{cache_key(songs_folder)}_{LAZER_CACHE_NAME}"
     return songs_folder / CACHE_NAME
 
 
@@ -425,6 +636,9 @@ def scan_songs(songs_folder: Path, progress_cb=None, include_audio_length: bool 
     parallel. Swapping still works because it only needs BPM, first note time,
     audio filename, and paths.
     """
+    if is_lazer_root(songs_folder):
+        return scan_lazer(songs_folder, progress_cb=progress_cb, include_audio_length=include_audio_length)
+
     osu_files = list(songs_folder.rglob("*.osu"))
     maps: list[BeatmapInfo] = []
     total = max(1, len(osu_files))
@@ -458,10 +672,13 @@ def scan_songs(songs_folder: Path, progress_cb=None, include_audio_length: bool 
         deduped[str(Path(m.osu_path).resolve()).lower()] = m
     maps = list(deduped.values())
 
-    cache_path(songs_folder).write_text(
-        json.dumps([asdict(m) for m in maps], separators=(",", ":")),
-        encoding="utf-8",
-    )
+    try:
+        cache_path(songs_folder).write_text(
+            json.dumps([asdict(m) for m in maps], separators=(",", ":"), ensure_ascii=False),
+            encoding="utf-8",
+        )
+    except OSError:
+        pass
     return maps
 
 def load_cache(songs_folder: Path) -> list[BeatmapInfo]:
@@ -473,6 +690,12 @@ def load_cache(songs_folder: Path) -> list[BeatmapInfo]:
         for x in raw_items:
             if "map_start_note_ms" not in x:
                 x["map_start_note_ms"] = x.get("first_note_ms")
+            x.setdefault("storage_mode", "stable")
+            x.setdefault("lazer_root", "")
+            x.setdefault("beatmapset_id", "")
+            x.setdefault("beatmap_id", "")
+            x.setdefault("source_hash", "")
+            x.setdefault("audio_hash", "")
         loaded = [BeatmapInfo(**x) for x in raw_items]
         deduped: dict[str, BeatmapInfo] = {}
         for m in loaded:
@@ -628,6 +851,198 @@ def run_ffmpeg(cmd: list[str]) -> None:
         )
 
 
+def export_root() -> Path:
+    candidates = [
+        settings_dir() / "exports",
+        app_dir() / "exports",
+        Path.cwd() / "SongSwapperExports",
+    ]
+    last_error: Optional[OSError] = None
+    for root in candidates:
+        try:
+            root.mkdir(parents=True, exist_ok=True)
+            return root
+        except OSError as e:
+            last_error = e
+    raise RuntimeError(f"Could not create an export directory: {last_error}")
+
+
+def unique_path(path: Path) -> Path:
+    if not path.exists():
+        return path
+    stem = path.stem
+    suffix = path.suffix
+    n = 2
+    while True:
+        candidate = path.with_name(f"{stem} ({n}){suffix}")
+        if not candidate.exists():
+            return candidate
+        n += 1
+
+
+def set_export_filename(map_a: BeatmapInfo, map_b: BeatmapInfo) -> str:
+    a = f"{map_a.artist} - {map_a.title} [{map_a.version}]"
+    b = f"{map_b.artist} - {map_b.title}"
+    return safe_filename(f"{a} swapped with {b}", "swapped-beatmap") + ".osz"
+
+
+def osu_export_filename(info: BeatmapInfo) -> str:
+    artist = info.artist or "Unknown Artist"
+    title = info.title or "Unknown Title"
+    creator = info.creator or "Unknown Creator"
+    version = info.version or "Unknown Difficulty"
+    return safe_filename(f"{artist} - {title} ({creator}) [{version}].osu", f"{info.source_hash[:12]}.osu")
+
+
+def mutate_osu_for_lazer_import(text: str) -> str:
+    lines = text.splitlines()
+    out: list[str] = []
+    seen_beatmap_id = False
+    seen_set_id = False
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("BeatmapID:"):
+            out.append("BeatmapID:0")
+            seen_beatmap_id = True
+        elif stripped.startswith("BeatmapSetID:"):
+            out.append("BeatmapSetID:-1")
+            seen_set_id = True
+        elif stripped.startswith("Version:") and "(SongSwapper)" not in stripped:
+            out.append(f"{line} (SongSwapper)")
+        else:
+            out.append(line)
+
+        if stripped == "[Difficulty]":
+            if not seen_beatmap_id:
+                out.insert(max(0, len(out) - 1), "BeatmapID:0")
+                seen_beatmap_id = True
+            if not seen_set_id:
+                out.insert(max(0, len(out) - 1), "BeatmapSetID:-1")
+                seen_set_id = True
+
+    return "\n".join(out) + "\n"
+
+
+def referenced_resource_names(path: Path) -> set[str]:
+    try:
+        text = read_text(path)
+    except Exception:
+        return set()
+    lines = text.splitlines()
+    names: set[str] = set()
+    general = key_values(section_lines(lines, "General"))
+    audio_name = general.get("AudioFilename", "").strip()
+    if audio_name:
+        names.add(audio_name)
+
+    for section in ("Events", "TimingPoints", "HitObjects"):
+        for line in section_lines(lines, section):
+            for match in re.finditer(r'"([^"]+\.[^"]+)"', line):
+                names.add(match.group(1))
+            if section == "HitObjects":
+                parts = line.split(",")
+                if len(parts) >= 6:
+                    for piece in parts[5:]:
+                        piece = piece.strip()
+                        if "." in piece and not any(ch in piece for ch in "|:"):
+                            names.add(piece)
+
+    return {normalised_archive_name(n) for n in names if n}
+
+
+def lazer_set_maps(lazer_root: Path, map_a: BeatmapInfo) -> list[BeatmapInfo]:
+    if not map_a.beatmapset_id:
+        return [map_a]
+    maps: list[BeatmapInfo] = []
+    for blob in iter_lazer_blobs(lazer_root):
+        if blob.extension != ".osu":
+            continue
+        info = parse_osu(
+            blob.path,
+            storage_mode="lazer",
+            lazer_root=str(lazer_root),
+            source_hash=blob.hash,
+        )
+        if info and info.beatmapset_id == map_a.beatmapset_id:
+            maps.append(info)
+    return maps or [map_a]
+
+
+def collect_lazer_set_blobs(lazer_root: Path, maps: list[BeatmapInfo]) -> list[LazerBlob]:
+    map_times = [Path(m.osu_path).stat().st_mtime for m in maps if Path(m.osu_path).exists()]
+    if not map_times:
+        return []
+    blobs = iter_lazer_blobs(lazer_root)
+    for window_seconds in (2.5, 10.0, 60.0):
+        candidates = [
+            blob for blob in blobs
+            if min(abs(blob.mtime - t) for t in map_times) <= window_seconds
+        ]
+        if len(candidates) >= len(maps):
+            return candidates
+    return []
+
+
+def map_referenced_lazer_resources(
+    maps: list[BeatmapInfo],
+    blobs: list[LazerBlob],
+    original_audio_hash: str,
+) -> dict[str, Path]:
+    resource_names: set[str] = set()
+    for info in maps:
+        resource_names.update(referenced_resource_names(Path(info.osu_path)))
+
+    by_ext: dict[str, list[LazerBlob]] = defaultdict(list)
+    for blob in blobs:
+        if blob.extension == ".osu" or blob.hash == original_audio_hash:
+            continue
+        by_ext[blob.extension].append(blob)
+
+    for values in by_ext.values():
+        values.sort(key=lambda b: b.size, reverse=True)
+
+    mapped: dict[str, Path] = {}
+    used_hashes: set[str] = set()
+    for name in sorted(resource_names):
+        ext = Path(name).suffix.lower()
+        if ext in AUDIO_EXTENSIONS and name.casefold() == maps[0].audio_filename.casefold():
+            continue
+        candidates = [b for b in by_ext.get(ext, []) if b.hash not in used_hashes]
+        if not candidates:
+            continue
+        chosen = candidates[0]
+        mapped[name] = chosen.path
+        used_hashes.add(chosen.hash)
+    return mapped
+
+
+def make_lazer_osz(
+    map_a: BeatmapInfo,
+    map_b: BeatmapInfo,
+    generated_audio: Path,
+) -> Path:
+    lazer_root = Path(map_a.lazer_root or map_a.folder_path)
+    maps = lazer_set_maps(lazer_root, map_a)
+    blobs = collect_lazer_set_blobs(lazer_root, maps)
+    resources = map_referenced_lazer_resources(maps, blobs, map_a.audio_hash)
+
+    target = unique_path(export_root() / set_export_filename(map_a, map_b))
+    with zipfile.ZipFile(target, "w", compression=zipfile.ZIP_DEFLATED) as z:
+        for info in maps:
+            osu_text = read_text(Path(info.osu_path))
+            z.writestr(osu_export_filename(info), mutate_osu_for_lazer_import(osu_text))
+
+        z.write(generated_audio, normalised_archive_name(map_a.audio_filename))
+
+        for filename, source in sorted(resources.items()):
+            if filename.casefold() == map_a.audio_filename.casefold():
+                continue
+            if source.exists():
+                z.write(source, normalised_archive_name(filename))
+
+    return target
+
+
 def atempo_chain(speed_factor: float) -> str:
     """Build a pitch-preserving ffmpeg atempo chain.
 
@@ -712,11 +1127,19 @@ def make_aligned_audio(
     map_b_sync_ms: Optional[int] = None,
 ) -> Path:
     """
-    Correct swap behaviour:
-      1. Keep Beatmap A's .osu AudioFilename unchanged.
-      2. Rename Beatmap A's original audio to '<name> (Changed).mp3'.
-      3. Create Beatmap B's aligned audio using Beatmap A's original audio filename.
+    Stable maps are changed in-place. Lazer maps are exported as a new .osz
+    because the lazer file store is content-addressed by SHA-256.
     """
+    if map_a.storage_mode == "lazer":
+        return make_lazer_aligned_osz(
+            map_a,
+            map_b,
+            speed_factor=speed_factor,
+            preserve_pitch=preserve_pitch,
+            map_a_sync_ms=map_a_sync_ms,
+            map_b_sync_ms=map_b_sync_ms,
+        )
+
     a_original_audio = Path(map_a.audio_path)
     a_folder = Path(map_a.folder_path)
     backup_path = unique_changed_name(a_folder, map_a.audio_filename)
@@ -798,6 +1221,58 @@ def make_aligned_audio(
             except Exception:
                 pass
         raise
+
+
+def make_lazer_aligned_osz(
+    map_a: BeatmapInfo,
+    map_b: BeatmapInfo,
+    speed_factor: float = 1.0,
+    preserve_pitch: bool = True,
+    map_a_sync_ms: Optional[int] = None,
+    map_b_sync_ms: Optional[int] = None,
+) -> Path:
+    a_original_audio = Path(map_a.audio_path)
+    src_b = Path(map_b.audio_path)
+    if not a_original_audio.exists():
+        raise RuntimeError(f"Beatmap A audio blob does not exist:\n{a_original_audio}")
+    if not src_b.exists():
+        raise RuntimeError(f"Beatmap B audio blob does not exist:\n{src_b}")
+
+    a_sync = map_a_sync_ms if map_a_sync_ms is not None else (map_a.first_note_ms or 0)
+    b_sync = map_b_sync_ms if map_b_sync_ms is not None else (map_b.first_note_ms or 0)
+    transformed_b_first = int(round(b_sync / max(speed_factor, 0.0001)))
+    offset_ms = a_sync - transformed_b_first
+
+    temp_dir = export_root() / "_tmp"
+    temp_dir.mkdir(parents=True, exist_ok=True)
+    temp_output = unique_path(temp_dir / f"swapped{Path(map_a.audio_filename).suffix or '.mp3'}")
+
+    try:
+        if map_a.audio_length_seconds is None:
+            map_a.audio_length_seconds = audio_length(a_original_audio)
+        b_length_seconds = audio_length(src_b)
+
+        target_length_seconds = map_a.audio_length_seconds
+        if b_length_seconds and b_length_seconds > 0:
+            transformed_b_length = b_length_seconds / max(speed_factor, 0.0001)
+            needed = transformed_b_length + (offset_ms / 1000.0) if offset_ms >= 0 else max(0.0, transformed_b_length - (abs(offset_ms) / 1000.0))
+            target_length_seconds = needed if target_length_seconds is None else max(target_length_seconds, needed)
+
+        make_aligned_audio_file(
+            src_b,
+            temp_output,
+            offset_ms,
+            target_length_seconds=target_length_seconds,
+            speed_factor=speed_factor,
+            preserve_pitch=preserve_pitch,
+        )
+        return make_lazer_osz(map_a, map_b, temp_output)
+    finally:
+        if temp_output.exists():
+            try:
+                temp_output.unlink()
+            except Exception:
+                pass
 
 
 class WorkerSignals(QObject):
@@ -893,7 +1368,7 @@ class MainWindow(QMainWindow):
         browse.clicked.connect(self.browse_folder)
         scan.clicked.connect(self.scan_folder)
         load.clicked.connect(self.load_cache_clicked)
-        top.addWidget(QLabel("Songs folder:"))
+        top.addWidget(QLabel("osu! lazer data folder:"))
         top.addWidget(self.folder_input, 1)
         top.addWidget(browse)
         top.addWidget(load)
@@ -995,7 +1470,7 @@ class MainWindow(QMainWindow):
         swap_layout.addLayout(controls)
 
         self.progress = QProgressBar()
-        self.status = QLabel("Load cache or fast scan your osu! Songs folder.")
+        self.status = QLabel("Select the osu! lazer data folder containing client.realm and files, then scan.")
         swap_layout.addWidget(self.progress)
         swap_layout.addWidget(self.status)
 
@@ -1008,7 +1483,7 @@ class MainWindow(QMainWindow):
         self.scan_revert_btn.clicked.connect(self.scan_reverts_clicked)
         self.revert_btn = QPushButton("Revert Selected")
         self.revert_btn.clicked.connect(self.revert_selected_clicked)
-        revert_top.addWidget(QLabel("Find maps that have an original audio backup named (Changed)."))
+        revert_top.addWidget(QLabel("Revert is only for old Songs-folder swaps. Lazer swaps are exported as .osz files."))
         revert_top.addStretch(1)
         revert_top.addWidget(self.scan_revert_btn)
         revert_top.addWidget(self.revert_btn)
@@ -1047,7 +1522,7 @@ class MainWindow(QMainWindow):
         return Path(self.folder_input.text().strip().strip('"'))
 
     def browse_folder(self):
-        folder = QFileDialog.getExistingDirectory(self, "Select osu! Songs folder", self.folder_input.text())
+        folder = QFileDialog.getExistingDirectory(self, "Select osu! lazer data folder", self.folder_input.text())
         if folder:
             self.folder_input.setText(folder)
             save_songs_folder(folder)
@@ -1081,11 +1556,14 @@ class MainWindow(QMainWindow):
     def scan_folder(self):
         folder = self.folder()
         if not folder.exists():
-            QMessageBox.warning(self, "Missing folder", "That Songs folder does not exist.")
+            QMessageBox.warning(self, "Missing folder", "That osu! lazer data folder does not exist.")
+            return
+        if not is_lazer_root(folder):
+            QMessageBox.warning(self, "Not a lazer data folder", "Pick the folder that contains client.realm and the files directory.")
             return
         save_songs_folder(str(folder))
         self.progress.setValue(0)
-        self.status.setText("Fast scanning... lengths load when you select a map.")
+        self.status.setText("Fast scanning lazer storage... lengths load when you select a map.")
         self.swap_btn.setDisabled(True)
         self.scan_signals = WorkerSignals()
         signals = self.scan_signals
@@ -1383,6 +1861,9 @@ class MainWindow(QMainWindow):
         if not folder.exists():
             QMessageBox.warning(self, "Missing folder", "That Songs folder does not exist.")
             return
+        if is_lazer_root(folder):
+            QMessageBox.information(self, "Lazer export mode", "Lazer swaps are exported as new .osz files, so there is no in-place audio backup to revert.")
+            return
         save_songs_folder(str(folder))
         self.revert_list.clear()
         self.revert_details.setText("Scanning for (Changed) audio files...")
@@ -1455,6 +1936,17 @@ class MainWindow(QMainWindow):
                 f"({'pitch corrected' if self.preserve_pitch.isChecked() else 'pitch changes with speed'})"
             )
 
+        if self.map_a.storage_mode == "lazer":
+            action_text = (
+                "This will generate a new .osz for osu! lazer import. The existing lazer client.realm and files store will not be modified. "
+                "The exported beatmap copy resets online IDs and appends '(SongSwapper)' to difficulty names so it imports as a local copy. Continue?"
+            )
+        else:
+            action_text = (
+                "This will rename Beatmap A's original audio to '(Changed)', then create Beatmap B's aligned audio using Beatmap A's original filename. "
+                "Beatmap A's .osu file will NOT be changed. If Beatmap B's audio is shorter, silence will be added at the end to match Beatmap A's original length. Continue?"
+            )
+
         msg = (
             f"Beatmap A:\n{self.map_display(self.map_a)}\n\n"
             f"Beatmap B:\n{self.map_display(self.map_b)}\n\n"
@@ -1462,8 +1954,7 @@ class MainWindow(QMainWindow):
             f"Sync mode: {'main-BPM note' if self.use_bpm_sync() else 'map start note'}\n"
             f"{speed_line}\n"
             f"Offset after speed adjustment: {delta} ms\n\n"
-            "This will rename Beatmap A's original audio to '(Changed)', then create Beatmap B's aligned audio using Beatmap A's original filename. "
-            "Beatmap A's .osu file will NOT be changed. If Beatmap B's audio is shorter, silence will be added at the end to match Beatmap A's original length. Continue?"
+            f"{action_text}"
         )
         if QMessageBox.question(self, "Confirm swap", msg) != QMessageBox.Yes:
             return
@@ -1477,7 +1968,10 @@ class MainWindow(QMainWindow):
                 map_b_sync_ms=b_sync_ms,
             )
             QMessageBox.information(self, "Complete", f"Done!\n\nCreated:\n{out}")
-            self.status.setText("Complete! Beatmap A's .osu AudioFilename was not changed.")
+            if self.map_a.storage_mode == "lazer":
+                self.status.setText("Complete! Import the created .osz into osu! lazer.")
+            else:
+                self.status.setText("Complete! Beatmap A's .osu AudioFilename was not changed.")
         except Exception as e:
             QMessageBox.critical(self, "Swap failed", str(e))
 

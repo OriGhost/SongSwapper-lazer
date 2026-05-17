@@ -1,43 +1,67 @@
-[![CodeFactor](https://www.codefactor.io/repository/github/slowDogged/songSwapper/badge)](https://www.codefactor.io/repository/github/slowDogged/songSwapper)
+# SongSwapper for osu! lazer
 
-# SongSwapper
+A GUI tool for creating osu! lazer-compatible swapped-song beatmap exports.
 
-A GUI based tool for swapping osu! beatmap audio with BPM based compatible songs.
+This fork targets the current osu! lazer storage layout. Lazer no longer stores
+beatmaps as normal `Songs/<set>/*.osu` folders. It stores every file as a
+SHA-256-addressed blob under:
 
-## Features
+```text
+<lazer data root>/files/<first hex>/<first two hex>/<sha256>
+```
 
-- Scan osu! Songs folder
-- Find same / half / double BPM maps
-- Auto speed up or slow-down songs to match the BPM
-- AAuto align audio by first playable object
-- Ignore spinners for first-note detection
-- Preserve `.osu` AudioFilename
-- Revert changed maps
-- Fast cached scanning
+The metadata that links original filenames to those blobs is stored in
+`client.realm`. Because the blob filename must equal the file content SHA-256,
+the safe workflow is to export a new `.osz` and import it back into lazer rather
+than overwriting files in-place.
+
+## What changed
+
+- Scans an osu! lazer data folder containing `client.realm` and `files`.
+- Reads `.osu` beatmap blobs directly from the lazer SHA-256 file store.
+- Resolves main audio blobs by beatmap set import timing and audio extension.
+- Finds same / half / double BPM candidates and optional speed-matched songs.
+- Creates a new `.osz` containing:
+  - the selected beatmap set's `.osu` difficulties,
+  - Beatmap B's aligned audio using Beatmap A's original `AudioFilename`,
+  - referenced background assets when they can be resolved from the file store.
+- Resets `BeatmapID` to `0` and `BeatmapSetID` to `-1`, and appends
+  `(SongSwapper)` to difficulty names so the export imports as a local copy.
 
 ## Requirements
 
-- Supports all OS
-- ~~-ffmpeg.exe included beside the program~~
-- ~~some machienes may not work with the ffmpeg packaged inside the program, so try installing ffmpeg by following this guide: https://www.youtube.com/watch?v=JR36oH35Fgg~~
-- ffmpeg is now included in the built binaries
+- Python 3.10+
+- PySide6
+- ffmpeg and ffprobe in `PATH`, or bundled beside the executable
+
+Install Python dependencies:
+
+```powershell
+pip install -r requirements.txt
+```
 
 ## Usage
 
-1. Open SongSwapper binary
-2. Select your osu! Songs folder
-3. Click Fast Scan / Rescan
-4. Pick Beatmap A
-5. Pick Beatmap B
-6. Click Create Changed Map Audio
+1. Close osu! lazer before scanning or importing exports.
+2. Run the app:
 
+   ```powershell
+   python osu_song_swapper.py
+   ```
 
-## Star History
+3. Select your osu! lazer data folder. It must contain `client.realm` and
+   `files`.
+4. Click `Fast Scan / Rescan`.
+5. Pick Beatmap A, the map/set whose song you want to replace in the export.
+6. Pick Beatmap B, the song source.
+7. Click `Create Changed Map Audio`.
+8. Import the generated `.osz` from the app's export folder into osu! lazer.
 
-<a href="https://www.star-history.com/#SlowDogged/SongSwapper&type=date&legend=top-left">
- <picture>
-   <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=SlowDogged/SongSwapper&type=date&theme=dark&legend=top-left" />
-   <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=SlowDogged/SongSwapper&type=date&legend=top-left" />
-   <img alt="Star History Chart" src="https://api.star-history.com/svg?repos=SlowDogged/SongSwapper&type=date&legend=top-left" />
- </picture>
-</a>
+The app does not modify `client.realm` or the `files` store.
+
+## Known limitation
+
+This version does not write into `client.realm`. That is intentional: direct
+Realm edits are fragile across lazer releases and can corrupt the local database
+if the object schema changes. The export-and-import workflow is slower but
+matches lazer's current content-addressed storage model.
