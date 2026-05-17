@@ -1,11 +1,17 @@
 # -*- mode: python ; coding: utf-8 -*-
 
+from pathlib import Path
+
+datas = []
+if Path('ffmpeg_bin').exists():
+    datas.append(('ffmpeg_bin', 'ffmpeg_bin'))
+
 
 a = Analysis(
     ['osu_song_swapper.py'],
     pathex=[],
     binaries=[],
-    datas=[],
+    datas=datas,
     hiddenimports=[],
     hookspath=[],
     hooksconfig={},

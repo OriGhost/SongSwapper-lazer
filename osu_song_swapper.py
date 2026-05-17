@@ -141,13 +141,41 @@ def default_songs_folder() -> str:
 
 
 def bundled_tool(name: str) -> str:
-    """Find ffmpeg/ffprobe from PATH or beside this script/EXE."""
+    """Find ffmpeg/ffprobe from PATH, beside the EXE, or PyInstaller data."""
     exe_name = name + (".exe" if sys.platform == "win32" else "")
-    beside = app_dir() / exe_name
-    if beside.exists():
-        return str(beside)
+
+    candidates = [
+        app_dir() / exe_name,
+        app_dir() / "ffmpeg_bin" / exe_name,
+    ]
+    if hasattr(sys, "_MEIPASS"):
+        bundled_root = Path(sys._MEIPASS)
+        candidates.extend([
+            bundled_root / exe_name,
+            bundled_root / "ffmpeg_bin" / exe_name,
+        ])
+
+    for candidate in candidates:
+        if candidate.exists():
+            return str(candidate)
+
     found = shutil.which(exe_name) or shutil.which(name)
-    return found or name
+    if found:
+        return found
+
+    searched = "\n".join(str(p) for p in candidates)
+    raise RuntimeError(
+        f"Missing required media tool: {exe_name}\n\n"
+        "Put ffmpeg.exe and ffprobe.exe beside SongSwapper-lazer.exe, "
+        "place them in a ffmpeg_bin folder beside the EXE, or install ffmpeg "
+        "and add it to PATH.\n\n"
+        f"Searched:\n{searched}"
+    )
+
+
+def ensure_media_tools() -> None:
+    bundled_tool("ffmpeg")
+    bundled_tool("ffprobe")
 
 
 def is_lazer_root(path: Path) -> bool:
@@ -1130,6 +1158,8 @@ def make_aligned_audio(
     Stable maps are changed in-place. Lazer maps are exported as a new .osz
     because the lazer file store is content-addressed by SHA-256.
     """
+    ensure_media_tools()
+
     if map_a.storage_mode == "lazer":
         return make_lazer_aligned_osz(
             map_a,

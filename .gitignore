@@ -187,6 +187,10 @@ test2/
 *.bat
 Osu!Radiotest.spec
 logs/
+release/
+vendor/
+tmp_appdata*/
+SongSwapperExports/
 
 # Node
 node_modules/

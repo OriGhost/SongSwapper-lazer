@@ -54,9 +54,9 @@ To rebuild it locally:
 .\build_exe.ps1
 ```
 
-The executable bundles Python and PySide6. It does not bundle ffmpeg/ffprobe;
-install ffmpeg system-wide or place `ffmpeg.exe` and `ffprobe.exe` next to the
-exe before using audio conversion.
+The release executable bundles ffmpeg and ffprobe. If you build manually without
+an `ffmpeg_bin` folder, install ffmpeg system-wide or place `ffmpeg.exe` and
+`ffprobe.exe` next to the exe before using audio conversion.
 
 ## Usage
 
