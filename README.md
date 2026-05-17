@@ -40,6 +40,24 @@ Install Python dependencies:
 pip install -r requirements.txt
 ```
 
+## Windows executable
+
+The Windows release build is a single-file PyInstaller executable:
+
+```text
+dist/SongSwapper-lazer.exe
+```
+
+To rebuild it locally:
+
+```powershell
+.\build_exe.ps1
+```
+
+The executable bundles Python and PySide6. It does not bundle ffmpeg/ffprobe;
+install ffmpeg system-wide or place `ffmpeg.exe` and `ffprobe.exe` next to the
+exe before using audio conversion.
+
 ## Usage
 
 1. Close osu! lazer before scanning or importing exports.
