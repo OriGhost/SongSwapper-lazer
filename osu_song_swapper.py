@@ -22,6 +22,7 @@ import threading
 import os
 import hashlib
 import re
+import time
 import zipfile
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -120,6 +121,15 @@ def save_songs_folder(path: str) -> None:
     save_app_config(data)
 
 
+def save_export_folder(path: str) -> None:
+    path = path.strip().strip('"')
+    if not path:
+        return
+    data = load_app_config()
+    data["export_folder"] = path
+    save_app_config(data)
+
+
 def default_songs_folder() -> str:
     cfg = load_app_config()
     saved = str(cfg.get("songs_folder", "")).strip()
@@ -138,6 +148,14 @@ def default_songs_folder() -> str:
         if g.exists():
             return str(g)
     return str(guesses[0]) if guesses else str(Path.home())
+
+
+def default_export_folder() -> str:
+    cfg = load_app_config()
+    saved = str(cfg.get("export_folder", "")).strip()
+    if saved:
+        return saved
+    return str(settings_dir() / "exports")
 
 
 def bundled_tool(name: str) -> str:
@@ -545,17 +563,116 @@ class LazerBlob:
     mtime: float
 
 
-def iter_lazer_blobs(lazer_root: Path) -> list[LazerBlob]:
-    files_root = lazer_root / "files"
-    blobs: list[LazerBlob] = []
-    for path in files_root.rglob("*"):
-        if not looks_like_lazer_blob(path):
+_LAZER_BLOB_INDEX_CACHE: dict[str, list[LazerBlob]] = {}
+PROGRESS_REFRESH_SECONDS = 0.25
+
+
+def worker_count(multiplier: int = 2) -> int:
+    return min(32, max(4, (os.cpu_count() or 4) * multiplier))
+
+
+def lazer_cache_key(lazer_root: Path) -> str:
+    try:
+        return str(lazer_root.resolve()).casefold()
+    except OSError:
+        return str(lazer_root).casefold()
+
+
+def walk_files(root: Path):
+    stack = [root]
+    while stack:
+        folder = stack.pop()
+        try:
+            with os.scandir(folder) as entries:
+                for entry in entries:
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append(Path(entry.path))
+                        elif entry.is_file(follow_symlinks=False):
+                            yield Path(entry.path)
+                    except OSError:
+                        continue
+        except OSError:
             continue
+
+
+def inspect_lazer_blob(path: Path) -> Optional[LazerBlob]:
+    try:
+        if not looks_like_lazer_blob(path):
+            return None
         ext = blob_extension(path)
         if not ext:
-            continue
+            return None
         stat = path.stat()
-        blobs.append(LazerBlob(path=path, hash=path.name.lower(), extension=ext, size=stat.st_size, mtime=stat.st_mtime))
+        return LazerBlob(path=path, hash=path.name.lower(), extension=ext, size=stat.st_size, mtime=stat.st_mtime)
+    except OSError:
+        return None
+
+
+def iter_lazer_blobs(
+    lazer_root: Path,
+    progress_cb=None,
+    progress_start: int = 0,
+    progress_span: int = 35,
+    force_refresh: bool = False,
+) -> list[LazerBlob]:
+    cache_id = lazer_cache_key(lazer_root)
+    if not force_refresh and cache_id in _LAZER_BLOB_INDEX_CACHE:
+        cached = list(_LAZER_BLOB_INDEX_CACHE[cache_id])
+        if progress_cb:
+            progress_cb(
+                min(100, progress_start + progress_span),
+                f"Using cached lazer file index ({len(cached)} recognized files).",
+            )
+        return cached
+
+    files_root = lazer_root / "files"
+    if progress_cb:
+        progress_cb(progress_start, "Indexing lazer file store...")
+
+    paths: list[Path] = []
+    last_emit = time.monotonic()
+    for path in walk_files(files_root):
+        paths.append(path)
+        now = time.monotonic()
+        if progress_cb and now - last_emit >= PROGRESS_REFRESH_SECONDS:
+            progress_cb(progress_start, f"Indexing lazer file store... {len(paths)} files found")
+            last_emit = now
+
+    total = len(paths)
+    if total == 0:
+        _LAZER_BLOB_INDEX_CACHE[cache_id] = []
+        if progress_cb:
+            progress_cb(min(100, progress_start + progress_span), "No lazer files found.")
+        return []
+
+    blobs: list[LazerBlob] = []
+    workers = worker_count()
+    if progress_cb:
+        progress_cb(progress_start, f"Reading file headers with {workers} workers... 0/{total}")
+
+    done = 0
+    last_emit = time.monotonic()
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        futures = [executor.submit(inspect_lazer_blob, path) for path in paths]
+        for future in as_completed(futures):
+            done += 1
+            try:
+                blob = future.result()
+                if blob:
+                    blobs.append(blob)
+            except Exception:
+                pass
+            now = time.monotonic()
+            if progress_cb and (done == total or done % 200 == 0 or now - last_emit >= PROGRESS_REFRESH_SECONDS):
+                percent = progress_start + int(done / total * progress_span)
+                progress_cb(
+                    min(100, percent),
+                    f"Reading file headers with {workers} workers... {done}/{total} ({len(blobs)} recognized)",
+                )
+                last_emit = now
+
+    _LAZER_BLOB_INDEX_CACHE[cache_id] = list(blobs)
     return blobs
 
 
@@ -593,29 +710,52 @@ def resolve_lazer_audio(
 
 
 def scan_lazer(lazer_root: Path, progress_cb=None, include_audio_length: bool = False) -> list[BeatmapInfo]:
-    blobs = iter_lazer_blobs(lazer_root)
+    blobs = iter_lazer_blobs(lazer_root, progress_cb=progress_cb, progress_start=0, progress_span=40, force_refresh=True)
     osu_blobs = [b for b in blobs if b.extension == ".osu"]
     audio_blobs = [b for b in blobs if b.extension in AUDIO_EXTENSIONS]
     maps_by_set: dict[str, list[BeatmapInfo]] = defaultdict(list)
 
-    total = max(1, len(osu_blobs))
-    for index, blob in enumerate(osu_blobs, start=1):
-        info = parse_osu(
+    if not osu_blobs:
+        if progress_cb:
+            progress_cb(100, "No lazer beatmaps found.")
+        return []
+
+    total = len(osu_blobs)
+    workers = worker_count()
+    if progress_cb:
+        progress_cb(40, f"Parsing lazer beatmaps with {workers} workers... 0/{total}")
+
+    def parse_lazer_blob(blob: LazerBlob) -> Optional[BeatmapInfo]:
+        return parse_osu(
             blob.path,
             include_audio_length=False,
             storage_mode="lazer",
             lazer_root=str(lazer_root),
             source_hash=blob.hash,
         )
-        if info and info.bpm is not None and info.first_note_ms is not None:
-            set_key = info.beatmapset_id or info.source_hash
-            maps_by_set[set_key].append(info)
-        if progress_cb and (index % 50 == 0 or index == total):
-            progress_cb(int(index / total * 55), f"Scanning lazer beatmaps {index}/{total}...")
+
+    done = 0
+    last_emit = time.monotonic()
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        futures = [executor.submit(parse_lazer_blob, blob) for blob in osu_blobs]
+        for future in as_completed(futures):
+            done += 1
+            try:
+                info = future.result()
+                if info and info.bpm is not None and info.first_note_ms is not None:
+                    set_key = info.beatmapset_id or info.source_hash
+                    maps_by_set[set_key].append(info)
+            except Exception:
+                pass
+            now = time.monotonic()
+            if progress_cb and (done == total or done % 50 == 0 or now - last_emit >= PROGRESS_REFRESH_SECONDS):
+                progress_cb(40 + int(done / total * 35), f"Parsing lazer beatmaps with {workers} workers... {done}/{total}")
+                last_emit = now
 
     resolved: list[BeatmapInfo] = []
     set_items = list(maps_by_set.items())
     total_sets = max(1, len(set_items))
+    last_emit = time.monotonic()
     for index, (_set_id, set_maps) in enumerate(set_items, start=1):
         audio_by_name: dict[str, Optional[LazerBlob]] = {}
         for info in set_maps:
@@ -630,8 +770,10 @@ def scan_lazer(lazer_root: Path, progress_cb=None, include_audio_length: bool = 
             if include_audio_length:
                 info.audio_length_seconds = audio_length(audio.path)
             resolved.append(info)
-        if progress_cb and (index % 20 == 0 or index == total_sets):
-            progress_cb(55 + int(index / total_sets * 45), f"Resolving lazer audio {index}/{total_sets} sets...")
+        now = time.monotonic()
+        if progress_cb and (index == total_sets or index % 5 == 0 or now - last_emit >= PROGRESS_REFRESH_SECONDS):
+            progress_cb(75 + int(index / total_sets * 25), f"Resolving lazer audio {index}/{total_sets} sets...")
+            last_emit = now
 
     deduped: dict[str, BeatmapInfo] = {}
     for m in resolved:
@@ -671,7 +813,7 @@ def scan_songs(songs_folder: Path, progress_cb=None, include_audio_length: bool 
     maps: list[BeatmapInfo] = []
     total = max(1, len(osu_files))
     done = 0
-    workers = min(32, max(4, (os.cpu_count() or 4) * 2))
+    workers = worker_count()
 
     def parse_one(osu_file: Path) -> Optional[BeatmapInfo]:
         info = parse_osu(osu_file, include_audio_length=include_audio_length)
@@ -879,7 +1021,15 @@ def run_ffmpeg(cmd: list[str]) -> None:
         )
 
 
-def export_root() -> Path:
+def export_root(preferred: Optional[Path] = None) -> Path:
+    if preferred and str(preferred).strip():
+        try:
+            root = preferred.expanduser()
+            root.mkdir(parents=True, exist_ok=True)
+            return root
+        except OSError as e:
+            raise RuntimeError(f"Could not create the configured export directory:\n{preferred}\n\n{e}") from e
+
     candidates = [
         settings_dir() / "exports",
         app_dir() / "exports",
@@ -1048,13 +1198,15 @@ def make_lazer_osz(
     map_a: BeatmapInfo,
     map_b: BeatmapInfo,
     generated_audio: Path,
+    output_dir: Optional[Path] = None,
+    set_maps: Optional[list[BeatmapInfo]] = None,
 ) -> Path:
     lazer_root = Path(map_a.lazer_root or map_a.folder_path)
-    maps = lazer_set_maps(lazer_root, map_a)
+    maps = set_maps or lazer_set_maps(lazer_root, map_a)
     blobs = collect_lazer_set_blobs(lazer_root, maps)
     resources = map_referenced_lazer_resources(maps, blobs, map_a.audio_hash)
 
-    target = unique_path(export_root() / set_export_filename(map_a, map_b))
+    target = unique_path(export_root(output_dir) / set_export_filename(map_a, map_b))
     with zipfile.ZipFile(target, "w", compression=zipfile.ZIP_DEFLATED) as z:
         for info in maps:
             osu_text = read_text(Path(info.osu_path))
@@ -1153,6 +1305,8 @@ def make_aligned_audio(
     preserve_pitch: bool = True,
     map_a_sync_ms: Optional[int] = None,
     map_b_sync_ms: Optional[int] = None,
+    output_dir: Optional[Path] = None,
+    set_maps: Optional[list[BeatmapInfo]] = None,
 ) -> Path:
     """
     Stable maps are changed in-place. Lazer maps are exported as a new .osz
@@ -1168,6 +1322,8 @@ def make_aligned_audio(
             preserve_pitch=preserve_pitch,
             map_a_sync_ms=map_a_sync_ms,
             map_b_sync_ms=map_b_sync_ms,
+            output_dir=output_dir,
+            set_maps=set_maps,
         )
 
     a_original_audio = Path(map_a.audio_path)
@@ -1260,6 +1416,8 @@ def make_lazer_aligned_osz(
     preserve_pitch: bool = True,
     map_a_sync_ms: Optional[int] = None,
     map_b_sync_ms: Optional[int] = None,
+    output_dir: Optional[Path] = None,
+    set_maps: Optional[list[BeatmapInfo]] = None,
 ) -> Path:
     a_original_audio = Path(map_a.audio_path)
     src_b = Path(map_b.audio_path)
@@ -1273,7 +1431,8 @@ def make_lazer_aligned_osz(
     transformed_b_first = int(round(b_sync / max(speed_factor, 0.0001)))
     offset_ms = a_sync - transformed_b_first
 
-    temp_dir = export_root() / "_tmp"
+    root = export_root(output_dir)
+    temp_dir = root / "_tmp"
     temp_dir.mkdir(parents=True, exist_ok=True)
     temp_output = unique_path(temp_dir / f"swapped{Path(map_a.audio_filename).suffix or '.mp3'}")
 
@@ -1296,7 +1455,7 @@ def make_lazer_aligned_osz(
             speed_factor=speed_factor,
             preserve_pitch=preserve_pitch,
         )
-        return make_lazer_osz(map_a, map_b, temp_output)
+        return make_lazer_osz(map_a, map_b, temp_output, output_dir=root, set_maps=set_maps)
     finally:
         if temp_output.exists():
             try:
@@ -1404,6 +1563,17 @@ class MainWindow(QMainWindow):
         top.addWidget(load)
         top.addWidget(scan)
         layout.addLayout(top)
+
+        output_row = QHBoxLayout()
+        output_row.setSpacing(6)
+        self.output_input = QLineEdit(default_export_folder())
+        self.output_input.editingFinished.connect(lambda: save_export_folder(self.output_input.text()))
+        output_browse = QPushButton("Browse Output")
+        output_browse.clicked.connect(self.browse_output_folder)
+        output_row.addWidget(QLabel("OSZ output folder:"))
+        output_row.addWidget(self.output_input, 1)
+        output_row.addWidget(output_browse)
+        layout.addLayout(output_row)
 
         self.tabs = QTabWidget()
         layout.addWidget(self.tabs, 1)
@@ -1551,11 +1721,21 @@ class MainWindow(QMainWindow):
     def folder(self) -> Path:
         return Path(self.folder_input.text().strip().strip('"'))
 
+    def output_folder(self) -> Path:
+        text = self.output_input.text().strip().strip('"')
+        return Path(text) if text else Path(default_export_folder())
+
     def browse_folder(self):
         folder = QFileDialog.getExistingDirectory(self, "Select osu! lazer data folder", self.folder_input.text())
         if folder:
             self.folder_input.setText(folder)
             save_songs_folder(folder)
+
+    def browse_output_folder(self):
+        folder = QFileDialog.getExistingDirectory(self, "Select OSZ output folder", self.output_input.text())
+        if folder:
+            self.output_input.setText(folder)
+            save_export_folder(folder)
 
     def set_maps(self, maps: list[BeatmapInfo]):
         # Keep the full cache internally, but remove visible duplicates later using
@@ -1592,8 +1772,10 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Not a lazer data folder", "Pick the folder that contains client.realm and the files directory.")
             return
         save_songs_folder(str(folder))
+        save_export_folder(str(self.output_folder()))
+        self.progress.setRange(0, 100)
         self.progress.setValue(0)
-        self.status.setText("Fast scanning lazer storage... lengths load when you select a map.")
+        self.status.setText("Indexing lazer file store... lengths load when you select a map.")
         self.swap_btn.setDisabled(True)
         self.scan_signals = WorkerSignals()
         signals = self.scan_signals
@@ -1606,6 +1788,7 @@ class MainWindow(QMainWindow):
 
         def scan_error(e):
             self.swap_btn.setEnabled(True)
+            self.status.setText("Scan failed.")
             QMessageBox.critical(self, "Scan error", e)
 
         signals.done.connect(scan_done)
@@ -1950,11 +2133,28 @@ class MainWindow(QMainWindow):
         except Exception as e:
             QMessageBox.critical(self, "Revert failed", str(e))
 
+    def selected_lazer_set_maps(self) -> Optional[list[BeatmapInfo]]:
+        if not self.map_a or self.map_a.storage_mode != "lazer":
+            return None
+        if not self.map_a.beatmapset_id:
+            return [self.map_a]
+
+        root_key = lazer_cache_key(Path(self.map_a.lazer_root or self.map_a.folder_path))
+        maps = [
+            m for m in self.maps
+            if m.storage_mode == "lazer"
+            and m.beatmapset_id == self.map_a.beatmapset_id
+            and lazer_cache_key(Path(m.lazer_root or m.folder_path)) == root_key
+        ]
+        return maps or [self.map_a]
+
     def swap_clicked(self):
         if not self.map_a or not self.map_b:
             QMessageBox.warning(self, "Pick maps", "Select Beatmap A and Beatmap B first.")
             return
 
+        output_dir = self.output_folder()
+        save_export_folder(str(output_dir))
         a_sync_ms = self.sync_note_ms(self.map_a)
         b_sync_ms = self.sync_note_ms(self.map_b)
         transformed_b_first = int(round(b_sync_ms / max(self.selected_speed_factor, 0.0001)))
@@ -1969,7 +2169,9 @@ class MainWindow(QMainWindow):
         if self.map_a.storage_mode == "lazer":
             action_text = (
                 "This will generate a new .osz for osu! lazer import. The existing lazer client.realm and files store will not be modified. "
-                "The exported beatmap copy resets online IDs and appends '(SongSwapper)' to difficulty names so it imports as a local copy. Continue?"
+                "The exported beatmap copy resets online IDs and appends '(SongSwapper)' to difficulty names so it imports as a local copy.\n\n"
+                f"OSZ output folder:\n{output_dir}\n\n"
+                "Continue?"
             )
         else:
             action_text = (
@@ -1996,6 +2198,8 @@ class MainWindow(QMainWindow):
                 preserve_pitch=self.preserve_pitch.isChecked(),
                 map_a_sync_ms=a_sync_ms,
                 map_b_sync_ms=b_sync_ms,
+                output_dir=output_dir if self.map_a.storage_mode == "lazer" else None,
+                set_maps=self.selected_lazer_set_maps(),
             )
             QMessageBox.information(self, "Complete", f"Done!\n\nCreated:\n{out}")
             if self.map_a.storage_mode == "lazer":

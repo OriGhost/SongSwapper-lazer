@@ -18,9 +18,12 @@ than overwriting files in-place.
 ## What changed
 
 - Scans an osu! lazer data folder containing `client.realm` and `files`.
+- Uses parallel blob header scanning and beatmap parsing, with progress updates
+  during large lazer file-store reads.
 - Reads `.osu` beatmap blobs directly from the lazer SHA-256 file store.
 - Resolves main audio blobs by beatmap set import timing and audio extension.
 - Finds same / half / double BPM candidates and optional speed-matched songs.
+- Lets you choose the output folder for generated `.osz` exports.
 - Creates a new `.osz` containing:
   - the selected beatmap set's `.osu` difficulties,
   - Beatmap B's aligned audio using Beatmap A's original `AudioFilename`,
@@ -69,11 +72,12 @@ an `ffmpeg_bin` folder, install ffmpeg system-wide or place `ffmpeg.exe` and
 
 3. Select your osu! lazer data folder. It must contain `client.realm` and
    `files`.
-4. Click `Fast Scan / Rescan`.
-5. Pick Beatmap A, the map/set whose song you want to replace in the export.
-6. Pick Beatmap B, the song source.
-7. Click `Create Changed Map Audio`.
-8. Import the generated `.osz` from the app's export folder into osu! lazer.
+4. Select the `OSZ output folder` where generated exports should be written.
+5. Click `Fast Scan / Rescan`.
+6. Pick Beatmap A, the map/set whose song you want to replace in the export.
+7. Pick Beatmap B, the song source.
+8. Click `Create Changed Map Audio`.
+9. Import the generated `.osz` from your chosen output folder into osu! lazer.
 
 The app does not modify `client.realm` or the `files` store.
 
