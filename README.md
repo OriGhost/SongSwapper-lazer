@@ -15,6 +15,15 @@ The metadata that links original filenames to those blobs is stored in
 the safe workflow is to export a new `.osz` and import it back into lazer rather
 than overwriting files in-place.
 
+## Ranked score warning
+
+This swapper is only for replacing songs in local beatmap exports. The generated
+`.osz` is imported as a local copy, not as the original ranked beatmap.
+
+After a song swap, the beatmap files and audio no longer match the official
+ranked beatmap content or hashes. Scores played on generated swapped maps are
+therefore local/unranked and will not submit as ranked scores.
+
 ## What changed
 
 - Scans an osu! lazer data folder containing `client.realm` and `files`.
@@ -80,6 +89,7 @@ an `ffmpeg_bin` folder, install ffmpeg system-wide or place `ffmpeg.exe` and
 9. Import the generated `.osz` from your chosen output folder into osu! lazer.
 
 The app does not modify `client.realm` or the `files` store.
+Generated swapped maps are local copies, so their scores are not ranked.
 
 ## Known limitation
 
