@@ -1064,6 +1064,12 @@ def set_export_filename(map_a: BeatmapInfo, map_b: BeatmapInfo) -> str:
     return safe_filename(f"{a} swapped with {b}", "swapped-beatmap") + ".osz"
 
 
+def audio_export_filename(map_a: BeatmapInfo, map_b: BeatmapInfo) -> str:
+    a = f"{map_a.artist} - {map_a.title} [{map_a.version}]"
+    b = f"{map_b.artist} - {map_b.title}"
+    return safe_filename(f"{a} swapped with {b}", "swapped-audio") + ".mp3"
+
+
 def osu_export_filename(info: BeatmapInfo) -> str:
     artist = info.artist or "Unknown Artist"
     title = info.title or "Unknown Title"
@@ -1298,6 +1304,44 @@ def make_aligned_audio_file(
     run_ffmpeg(cmd)
 
 
+def alignment_offset_ms(
+    map_a: BeatmapInfo,
+    map_b: BeatmapInfo,
+    speed_factor: float = 1.0,
+    map_a_sync_ms: Optional[int] = None,
+    map_b_sync_ms: Optional[int] = None,
+) -> int:
+    a_sync = map_a_sync_ms if map_a_sync_ms is not None else (map_a.first_note_ms or 0)
+    b_sync = map_b_sync_ms if map_b_sync_ms is not None else (map_b.first_note_ms or 0)
+    transformed_b_first = int(round(b_sync / max(speed_factor, 0.0001)))
+    return a_sync - transformed_b_first
+
+
+def aligned_target_length_seconds(
+    map_a: BeatmapInfo,
+    src_a: Path,
+    src_b: Path,
+    offset_ms: int,
+    speed_factor: float = 1.0,
+) -> Optional[float]:
+    if map_a.audio_length_seconds is None:
+        map_a.audio_length_seconds = audio_length(src_a)
+    b_length_seconds = audio_length(src_b)
+
+    target_length_seconds = map_a.audio_length_seconds
+    if b_length_seconds and b_length_seconds > 0:
+        transformed_b_length = b_length_seconds / max(speed_factor, 0.0001)
+        if offset_ms >= 0:
+            needed = transformed_b_length + (offset_ms / 1000.0)
+        else:
+            needed = max(0.0, transformed_b_length - (abs(offset_ms) / 1000.0))
+        if target_length_seconds is None:
+            target_length_seconds = needed
+        else:
+            target_length_seconds = max(target_length_seconds, needed)
+    return target_length_seconds
+
+
 def make_aligned_audio(
     map_a: BeatmapInfo,
     map_b: BeatmapInfo,
@@ -1332,10 +1376,7 @@ def make_aligned_audio(
     src_b = Path(map_b.audio_path)
     # If Beatmap B is being sped up/slowed down, its first note happens at
     # first_note / speed_factor in the produced audio.
-    a_sync = map_a_sync_ms if map_a_sync_ms is not None else (map_a.first_note_ms or 0)
-    b_sync = map_b_sync_ms if map_b_sync_ms is not None else (map_b.first_note_ms or 0)
-    transformed_b_first = int(round(b_sync / max(speed_factor, 0.0001)))
-    offset_ms = a_sync - transformed_b_first
+    offset_ms = alignment_offset_ms(map_a, map_b, speed_factor, map_a_sync_ms, map_b_sync_ms)
 
     if not a_original_audio.exists():
         raise RuntimeError(f"Beatmap A audio file does not exist:\n{a_original_audio}")
@@ -1347,26 +1388,12 @@ def make_aligned_audio(
         temp_output.unlink()
 
     try:
-        if map_a.audio_length_seconds is None:
-            map_a.audio_length_seconds = audio_length(a_original_audio)
-        b_length_seconds = audio_length(src_b)
-
         # Keep Beatmap B from being cut off after alignment/speed changes.
         # If we add silence at the start, the output must be longer by that
         # delay so the song can still reach its end. If we trim the start to
         # line up the BPM-sync note, we cannot preserve the trimmed intro, but
         # we still keep the rest of Beatmap B through to its ending.
-        target_length_seconds = map_a.audio_length_seconds
-        if b_length_seconds and b_length_seconds > 0:
-            transformed_b_length = b_length_seconds / max(speed_factor, 0.0001)
-            if offset_ms >= 0:
-                needed = transformed_b_length + (offset_ms / 1000.0)
-            else:
-                needed = max(0.0, transformed_b_length - (abs(offset_ms) / 1000.0))
-            if target_length_seconds is None:
-                target_length_seconds = needed
-            else:
-                target_length_seconds = max(target_length_seconds, needed)
+        target_length_seconds = aligned_target_length_seconds(map_a, a_original_audio, src_b, offset_ms, speed_factor)
 
         make_aligned_audio_file(
             src_b,
@@ -1426,10 +1453,7 @@ def make_lazer_aligned_osz(
     if not src_b.exists():
         raise RuntimeError(f"Beatmap B audio blob does not exist:\n{src_b}")
 
-    a_sync = map_a_sync_ms if map_a_sync_ms is not None else (map_a.first_note_ms or 0)
-    b_sync = map_b_sync_ms if map_b_sync_ms is not None else (map_b.first_note_ms or 0)
-    transformed_b_first = int(round(b_sync / max(speed_factor, 0.0001)))
-    offset_ms = a_sync - transformed_b_first
+    offset_ms = alignment_offset_ms(map_a, map_b, speed_factor, map_a_sync_ms, map_b_sync_ms)
 
     root = export_root(output_dir)
     temp_dir = root / "_tmp"
@@ -1437,15 +1461,7 @@ def make_lazer_aligned_osz(
     temp_output = unique_path(temp_dir / f"swapped{Path(map_a.audio_filename).suffix or '.mp3'}")
 
     try:
-        if map_a.audio_length_seconds is None:
-            map_a.audio_length_seconds = audio_length(a_original_audio)
-        b_length_seconds = audio_length(src_b)
-
-        target_length_seconds = map_a.audio_length_seconds
-        if b_length_seconds and b_length_seconds > 0:
-            transformed_b_length = b_length_seconds / max(speed_factor, 0.0001)
-            needed = transformed_b_length + (offset_ms / 1000.0) if offset_ms >= 0 else max(0.0, transformed_b_length - (abs(offset_ms) / 1000.0))
-            target_length_seconds = needed if target_length_seconds is None else max(target_length_seconds, needed)
+        target_length_seconds = aligned_target_length_seconds(map_a, a_original_audio, src_b, offset_ms, speed_factor)
 
         make_aligned_audio_file(
             src_b,
@@ -1462,6 +1478,50 @@ def make_lazer_aligned_osz(
                 temp_output.unlink()
             except Exception:
                 pass
+
+
+def make_lazer_aligned_mp3(
+    map_a: BeatmapInfo,
+    map_b: BeatmapInfo,
+    speed_factor: float = 1.0,
+    preserve_pitch: bool = True,
+    map_a_sync_ms: Optional[int] = None,
+    map_b_sync_ms: Optional[int] = None,
+    output_dir: Optional[Path] = None,
+) -> Path:
+    ensure_media_tools()
+    if map_a.storage_mode != "lazer":
+        raise RuntimeError("MP3-only export is only available for osu! lazer maps.")
+
+    a_original_audio = Path(map_a.audio_path)
+    src_b = Path(map_b.audio_path)
+    if not a_original_audio.exists():
+        raise RuntimeError(f"Beatmap A audio blob does not exist:\n{a_original_audio}")
+    if not src_b.exists():
+        raise RuntimeError(f"Beatmap B audio blob does not exist:\n{src_b}")
+
+    offset_ms = alignment_offset_ms(map_a, map_b, speed_factor, map_a_sync_ms, map_b_sync_ms)
+    root = export_root(output_dir)
+    target = unique_path(root / audio_export_filename(map_a, map_b))
+    target_length_seconds = aligned_target_length_seconds(map_a, a_original_audio, src_b, offset_ms, speed_factor)
+
+    try:
+        make_aligned_audio_file(
+            src_b,
+            target,
+            offset_ms,
+            target_length_seconds=target_length_seconds,
+            speed_factor=speed_factor,
+            preserve_pitch=preserve_pitch,
+        )
+        return target
+    except Exception:
+        if target.exists():
+            try:
+                target.unlink()
+            except Exception:
+                pass
+        raise
 
 
 class WorkerSignals(QObject):
@@ -1570,7 +1630,7 @@ class MainWindow(QMainWindow):
         self.output_input.editingFinished.connect(lambda: save_export_folder(self.output_input.text()))
         output_browse = QPushButton("Browse Output")
         output_browse.clicked.connect(self.browse_output_folder)
-        output_row.addWidget(QLabel("OSZ output folder:"))
+        output_row.addWidget(QLabel("Output folder:"))
         output_row.addWidget(self.output_input, 1)
         output_row.addWidget(output_browse)
         layout.addLayout(output_row)
@@ -1660,12 +1720,15 @@ class MainWindow(QMainWindow):
 
         self.swap_btn = QPushButton("Create Changed Map Audio")
         self.swap_btn.clicked.connect(self.swap_clicked)
+        self.export_mp3_btn = QPushButton("Export MP3 Only")
+        self.export_mp3_btn.clicked.connect(self.export_mp3_clicked)
         controls.addWidget(QLabel("BPM match tolerance (100 = ±0.100 BPM):"))
         controls.addWidget(self.tolerance)
         controls.addWidget(self.allow_speed_change)
         controls.addWidget(self.preserve_pitch)
         controls.addWidget(self.use_bpm_sync_note)
         controls.addStretch(1)
+        controls.addWidget(self.export_mp3_btn)
         controls.addWidget(self.swap_btn)
         swap_layout.addLayout(controls)
 
@@ -1732,7 +1795,7 @@ class MainWindow(QMainWindow):
             save_songs_folder(folder)
 
     def browse_output_folder(self):
-        folder = QFileDialog.getExistingDirectory(self, "Select OSZ output folder", self.output_input.text())
+        folder = QFileDialog.getExistingDirectory(self, "Select output folder", self.output_input.text())
         if folder:
             self.output_input.setText(folder)
             save_export_folder(folder)
@@ -1761,6 +1824,7 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "No cache", "No cache found. Press Fast Scan / Rescan first.")
             return
         self.swap_btn.setEnabled(True)
+        self.export_mp3_btn.setEnabled(True)
         self.set_maps(maps)
 
     def scan_folder(self):
@@ -1777,17 +1841,20 @@ class MainWindow(QMainWindow):
         self.progress.setValue(0)
         self.status.setText("Indexing lazer file store... lengths load when you select a map.")
         self.swap_btn.setDisabled(True)
+        self.export_mp3_btn.setDisabled(True)
         self.scan_signals = WorkerSignals()
         signals = self.scan_signals
         signals.progress.connect(lambda p, s: (self.progress.setValue(p), self.status.setText(s)))
 
         def scan_done(maps):
             self.swap_btn.setEnabled(True)
+            self.export_mp3_btn.setEnabled(True)
             self.set_maps(maps)
             self.progress.setValue(100)
 
         def scan_error(e):
             self.swap_btn.setEnabled(True)
+            self.export_mp3_btn.setEnabled(True)
             self.status.setText("Scan failed.")
             QMessageBox.critical(self, "Scan error", e)
 
@@ -2148,6 +2215,55 @@ class MainWindow(QMainWindow):
         ]
         return maps or [self.map_a]
 
+    def export_mp3_clicked(self):
+        if not self.map_a or not self.map_b:
+            QMessageBox.warning(self, "Pick maps", "Select Beatmap A and Beatmap B first.")
+            return
+        if self.map_a.storage_mode != "lazer":
+            QMessageBox.warning(self, "Lazer only", "MP3-only export is only available for osu! lazer maps.")
+            return
+
+        output_dir = self.output_folder()
+        save_export_folder(str(output_dir))
+        a_sync_ms = self.sync_note_ms(self.map_a)
+        b_sync_ms = self.sync_note_ms(self.map_b)
+        delta = alignment_offset_ms(self.map_a, self.map_b, self.selected_speed_factor, a_sync_ms, b_sync_ms)
+        speed_line = "No speed change"
+        if abs(self.selected_speed_factor - 1.0) >= 0.0001:
+            speed_line = (
+                f"Speed change: x{self.selected_speed_factor:.6f} "
+                f"({'pitch corrected' if self.preserve_pitch.isChecked() else 'pitch changes with speed'})"
+            )
+
+        msg = (
+            f"Beatmap A:\n{self.map_display(self.map_a)}\n\n"
+            f"Beatmap B:\n{self.map_display(self.map_b)}\n\n"
+            f"Category: {self.selected_b_category or 'Unknown'}\n"
+            f"Sync mode: {'main-BPM note' if self.use_bpm_sync() else 'map start note'}\n"
+            f"{speed_line}\n"
+            f"Offset after speed adjustment: {delta} ms\n\n"
+            "This will export only the aligned replacement audio as an .mp3 file. "
+            "It will not create a beatmap, import anything into osu!, or modify client.realm/files.\n\n"
+            f"Output folder:\n{output_dir}\n\n"
+            "Continue?"
+        )
+        if QMessageBox.question(self, "Confirm MP3 export", msg) != QMessageBox.Yes:
+            return
+        try:
+            out = make_lazer_aligned_mp3(
+                self.map_a,
+                self.map_b,
+                speed_factor=self.selected_speed_factor,
+                preserve_pitch=self.preserve_pitch.isChecked(),
+                map_a_sync_ms=a_sync_ms,
+                map_b_sync_ms=b_sync_ms,
+                output_dir=output_dir,
+            )
+            QMessageBox.information(self, "Complete", f"Done!\n\nCreated MP3:\n{out}")
+            self.status.setText("Complete! Exported the aligned replacement MP3.")
+        except Exception as e:
+            QMessageBox.critical(self, "MP3 export failed", str(e))
+
     def swap_clicked(self):
         if not self.map_a or not self.map_b:
             QMessageBox.warning(self, "Pick maps", "Select Beatmap A and Beatmap B first.")
@@ -2157,8 +2273,7 @@ class MainWindow(QMainWindow):
         save_export_folder(str(output_dir))
         a_sync_ms = self.sync_note_ms(self.map_a)
         b_sync_ms = self.sync_note_ms(self.map_b)
-        transformed_b_first = int(round(b_sync_ms / max(self.selected_speed_factor, 0.0001)))
-        delta = a_sync_ms - transformed_b_first
+        delta = alignment_offset_ms(self.map_a, self.map_b, self.selected_speed_factor, a_sync_ms, b_sync_ms)
         speed_line = "No speed change"
         if abs(self.selected_speed_factor - 1.0) >= 0.0001:
             speed_line = (
@@ -2170,7 +2285,7 @@ class MainWindow(QMainWindow):
             action_text = (
                 "This will generate a new .osz for osu! lazer import. The existing lazer client.realm and files store will not be modified. "
                 "The exported beatmap copy resets online IDs and appends '(SongSwapper)' to difficulty names so it imports as a local copy.\n\n"
-                f"OSZ output folder:\n{output_dir}\n\n"
+                f"Output folder:\n{output_dir}\n\n"
                 "Continue?"
             )
         else:

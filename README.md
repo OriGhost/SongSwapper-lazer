@@ -32,13 +32,15 @@ therefore local/unranked and will not submit as ranked scores.
 - Reads `.osu` beatmap blobs directly from the lazer SHA-256 file store.
 - Resolves main audio blobs by beatmap set import timing and audio extension.
 - Finds same / half / double BPM candidates and optional speed-matched songs.
-- Lets you choose the output folder for generated `.osz` exports.
+- Lets you choose the output folder for generated `.osz` and `.mp3` exports.
 - Creates a new `.osz` containing:
   - the selected beatmap set's `.osu` difficulties,
   - Beatmap B's aligned audio using Beatmap A's original `AudioFilename`,
   - referenced background assets when they can be resolved from the file store.
 - Resets `BeatmapID` to `0` and `BeatmapSetID` to `-1`, and appends
   `(SongSwapper)` to difficulty names so the export imports as a local copy.
+- Can export only the aligned replacement audio as an `.mp3` file without
+  creating an `.osz`.
 
 ## Requirements
 
@@ -81,12 +83,15 @@ an `ffmpeg_bin` folder, install ffmpeg system-wide or place `ffmpeg.exe` and
 
 3. Select your osu! lazer data folder. It must contain `client.realm` and
    `files`.
-4. Select the `OSZ output folder` where generated exports should be written.
+4. Select the `Output folder` where generated `.osz` or `.mp3` exports should
+   be written.
 5. Click `Fast Scan / Rescan`.
 6. Pick Beatmap A, the map/set whose song you want to replace in the export.
 7. Pick Beatmap B, the song source.
-8. Click `Create Changed Map Audio`.
-9. Import the generated `.osz` from your chosen output folder into osu! lazer.
+8. Click `Create Changed Map Audio` to create an importable `.osz`, or click
+   `Export MP3 Only` to write only the aligned replacement audio.
+9. Import the generated `.osz` from your chosen output folder into osu! lazer,
+   or use the exported `.mp3` manually.
 
 The app does not modify `client.realm` or the `files` store.
 Generated swapped maps are local copies, so their scores are not ranked.
